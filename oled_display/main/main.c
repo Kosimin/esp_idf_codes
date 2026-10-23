@@ -8,7 +8,7 @@
 #include "driver/i2c_master.h"
 #include "esp_err.h"
 #include "esp_log.h"
-
+#include "driver/gpio.h"
 
 #define SDA GPIO_NUM_21
 #define SCL GPIO_NUM_22
@@ -20,6 +20,24 @@
 #define HEIGHT 64
 #define PAGES 8
 #define BUFFER 128*8
+
+
+#define CLK GPIO_NUM_18
+#define DT  GPIO_NUM_19
+#define SW  GPIO_NUM_23
+
+
+typedef enum {
+    PAGE_HOME = 0,
+    PAGE_PROCESSES,
+    PAGE_VOLUME,
+    PAGE_MEDIA,
+    PAGE_LOCK,
+    PAGE_COUNT
+} page_t;
+
+volatile page_t selected_page = PAGE_HOME;
+
 
 static const uint8_t font[][5] = {
         {0x00, 0x00, 0x00, 0x00, 0x00}, // space (index 0 = ASCII 32)
@@ -308,7 +326,7 @@ void home(int cpu,int ramq, int gpu)
     draw_string(4,24,"RAM :");
     draw_number(40,24,ramq);
     draw_string(4,35,"GPU :");
-    if(home>=0)
+    if(gpu>=0)
         draw_number(40,35,gpu);
     else
         draw_string(40,35,"N/A");
@@ -330,19 +348,103 @@ void process(const all_info_t *info)
     }
     display_framebeffer();
 }
-void app_main(void)
+
+
+void lock_page(bool locked)
 {
-    I2C_init();
-    oled_init();
     clear_framebuffer();
-    // draw_line(0,0,127,63);
-    // draw_line(127,0,0,63);
-    // draw_rectangle(53,21,73,41);
-    // draw_char(0, 10, 'A');
-    // draw_string(0, 20, "HLOO WORLD");
-    // draw_string(0, 30, "I am adithya Kosimin");
-    // draw_string(0, 40, "age 19");
-    all_info_t info = {
+
+    draw_rectangle(0, 0, 127, 63);
+    draw_line(0, 9, 127, 9);
+
+    draw_string(49, 2, "LOCK");
+
+    if (locked)
+    {
+        draw_string(16, 20, "PC LOCKED");
+        draw_string(10, 40, "STATUS: DONE");
+    }
+    else
+    {
+        draw_string(16, 20, "LOCK PC?");
+        draw_string(10, 35, "PRESS TO LOCK");
+    }
+
+    display_framebeffer();
+}
+
+
+void volume_page(int volume)
+{
+    clear_framebuffer();
+
+    draw_rectangle(0, 0, 127, 63);
+    draw_line(0, 9, 127, 9);
+
+    draw_string(43, 2, "VOLUME");
+
+    draw_string(8, 17, "LEVEL:");
+
+    if (volume < 0)
+        volume = 0;
+    if (volume > 100)
+        volume = 100;
+
+    draw_number(55, 17, volume);
+
+    draw_rectangle(8, 32, 119, 42);
+
+    int bar_width = (volume * 109) / 100;
+
+    if (bar_width > 0)
+        draw_rectangle(9, 33, 8 + bar_width, 41);
+
+    draw_string(8, 49, "- DOWN");
+    draw_string(76, 49, "+ UP");
+
+    display_framebeffer();
+}
+
+
+void media_page(bool playing)
+{
+    clear_framebuffer();
+
+    draw_rectangle(0, 0, 127, 63);
+    draw_line(0, 9, 127, 9);
+
+    draw_string(43, 2, "MEDIA");
+
+    draw_string(8, 17, "PLAYER:");
+
+    if (playing)
+        draw_string(8, 29, "PLAYING");
+    else
+        draw_string(8, 29, "PAUSED");
+
+    draw_rectangle(28, 42, 100, 57);
+
+    if (playing)
+    {
+        // Pause symbol: two vertical bars
+        draw_rectangle(49, 46, 53, 53);
+        draw_rectangle(59, 46, 63, 53);
+    }
+    else
+    {
+        // Play symbol: a simple right-pointing triangle
+        draw_line(52, 45, 52, 54);
+        draw_line(53, 46, 53, 53);
+        draw_line(54, 47, 54, 52);
+        draw_line(55, 48, 55, 51);
+        pixel(56, 49, true);
+    }
+
+    display_framebeffer();
+}
+
+
+all_info_t info = {
         .process = {
         {"Process1", 10},
         {"Process2", 20},
@@ -356,11 +458,128 @@ void app_main(void)
         .page = 0,
         .selected_page = 0
     };
-    while(1)
+
+
+    void show_selected_page(void)
+{
+    switch (selected_page)
     {
-        home(10,12,12);
-        vTaskDelay(pdMS_TO_TICKS(500));
-        process(&info);
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        case PAGE_HOME:
+            home(info.cpu, info.ram, info.gpu);
+            break;
+
+        case PAGE_PROCESSES:
+            process(&info);
+            break;
+
+        case PAGE_VOLUME:
+            volume_page(65);
+            break;
+
+        case PAGE_MEDIA:
+            media_page(false);
+            break;
+
+        case PAGE_LOCK:
+            lock_page(false);
+            break;
+
+        default:
+            break;
     }
+}
+
+
+void rotary_task(void *pvParameters)
+{
+    int previous_clk = gpio_get_level(CLK);
+    int previous_button = gpio_get_level(SW);
+
+    while (1)
+    {
+        int clk = gpio_get_level(CLK);
+        int dt  = gpio_get_level(DT);
+        int sw  = gpio_get_level(SW);
+
+        // Rotate encoder to change pages
+        if (previous_clk == 1 && clk == 0)
+        {
+            if (dt == 1)
+            {
+                selected_page =
+                    (selected_page + 1) % PAGE_COUNT;
+            }
+            else
+            {
+                selected_page =
+                    (selected_page + PAGE_COUNT - 1) % PAGE_COUNT;
+            }
+
+            ESP_LOGI("ROTARY", "Selected page: %d",
+                     (int)selected_page);
+
+            show_selected_page();
+        }
+
+        // Detect button press
+        if (previous_button == 1 && sw == 0)
+        {
+            ESP_LOGI("ROTARY", "Encoder button pressed");
+        }
+
+        previous_clk = clk;
+        previous_button = sw;
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+
+
+
+void rotary_init(void)
+{
+    gpio_config_t encoder_config = {
+        .pin_bit_mask = (1ULL << CLK) |
+                        (1ULL << DT)  |
+                        (1ULL << SW),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+
+    ESP_ERROR_CHECK(gpio_config(&encoder_config));
+}
+
+
+void app_main(void)
+{
+    I2C_init();
+    oled_init();
+    clear_framebuffer();
+    rotary_init();
+    home(info.cpu, info.ram, info.gpu);
+    // draw_line(0,0,127,63);
+    // draw_line(127,0,0,63);
+    // draw_rectangle(53,21,73,41);
+    // draw_char(0, 10, 'A');
+    // draw_string(0, 20, "HLOO WORLD");
+    // draw_string(0, 30, "I am adithya Kosimin");
+    // draw_string(0, 40, "age 19");
+    
+    // while(1)
+    // {
+    //     home(10,12,12);
+    //     vTaskDelay(pdMS_TO_TICKS(1000));
+    //     process(&info);
+    //     vTaskDelay(pdMS_TO_TICKS(1000));
+    //     lock_page(true);
+    //     vTaskDelay(pdMS_TO_TICKS(1000));
+    //     volume_page(75);
+    //     vTaskDelay(pdMS_TO_TICKS(1000));
+    //     media_page(true);
+    //     vTaskDelay(pdMS_TO_TICKS(2000));
+    // }
+    xTaskCreate(rotary_task,"rotary_task",2048,NULL,5,NULL);
 }
